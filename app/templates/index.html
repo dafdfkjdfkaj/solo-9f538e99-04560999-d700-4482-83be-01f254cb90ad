@@ -64,6 +64,8 @@
         <div><label>KV 正文传输字节上限</label><input id="tx_budget" type="number" value="1280"></div>
         <div><label>续写端可重算提示 token 数</label><input id="rc_budget" type="number" value="3"></div>
         <div><label>模拟中断：备好前 N 个后缀 KV 行后中断（留空不中断）</label><input id="interrupt_after" type="number" placeholder="例如 1" min="0"></div>
+        <div><label>模拟断线：收到前 N 个 KV 字节后断开（留空不断线）</label><input id="drop_after" type="number" placeholder="例如 600" min="0"></div>
+        <div><label>模拟 KV 源不可用</label><select id="source_down" style="width:100%;padding:7px 9px;border:1px solid var(--bd);border-radius:6px;font-size:13px"><option value="0">否</option><option value="1">是</option></select></div>
       </div>
       <div class="row">
         <button type="submit">提交预填充</button>
@@ -187,6 +189,9 @@ async function doHandoff(pfState) {
   };
   const ia = $('interrupt_after').value.trim();
   if (ia !== '') payload.interrupt_after_suffix = parseInt(ia,10);
+  const da = $('drop_after').value.trim();
+  if (da !== '') payload.drop_after_bytes = parseInt(da,10);
+  if ($('source_down').value === '1') payload.simulate_source_down = true;
   const {ok, body} = await api('/api/handoff', {method:'POST', body: JSON.stringify(payload)});
   if (!ok || body.accepted === false) {
     log(`交接被拒：${body.reason || body.error} —— 首个 token ${j.first_token} 保留，续写未完成`);
@@ -223,8 +228,10 @@ function drawDecode(state) {
     ${bar(j.transfer_used_bytes, j.transfer_budget_bytes, 'tx')}
     <div class="kv">重算 token：${j.recompute_used} / ${j.recompute_budget}（剩余 ${j.recompute_remaining}）</div>
     ${bar(j.recompute_used, j.recompute_budget)}
-    <div class="kv">准备进度：重算 ${j.prepared_recompute}/${j.plan_recompute_tokens} · 传输 ${j.prepared_transfer}/${j.plan_transfer_tokens}</div>
-    ${j.reason ? `<div class="kv ${j.status==='failed'?'bad':''}" style="margin-top:6px">说明：${esc(j.reason)}</div>` : ''}
+    <div class="kv">准备进度：重算 ${j.prepared_recompute}/${j.plan_recompute_tokens} · 传输 ${j.prepared_transfer}/${j.plan_transfer_tokens}${j.prepared_fallback ? ` · 断线补齐重算 ${j.prepared_fallback}` : ''}</div>
+    ${j.pending_partial_bytes ? `<div class="kv">未完成分块：已收 ${j.pending_partial_bytes} 字节，还缺 ${j.pending_missing_bytes} 字节（重试只补收缺失字节）</div>` : ''}
+    ${j.disconnects ? `<div class="kv">断线次数：${j.disconnects}</div>` : ''}
+    ${j.reason ? `<div class="kv ${j.status==='failed'?'bad':(j.status==='interrupted'?'':'ok')}" style="margin-top:6px">说明：${esc(j.reason)}</div>` : ''}
     <div class="row">
       <button class="secondary" data-act="interrupt" ${j.status!=='preparing'?'disabled':''}>模拟中断（备好部分 KV 后）</button>
       <button data-act="retry" ${j.status!=='interrupted' && j.status!=='failed' ?'disabled':''}>重试（沿用已备 KV，继续计入原限额）</button>
@@ -240,9 +247,14 @@ function drawDecode(state) {
     state.data = body;
   };
   state.el.querySelector('[data-act=retry]').onclick = async () => {
-    const {ok, body} = await api(`/api/decode/${j.job_id}/retry`, {method:'POST'});
+    // A retried attempt is a restored connection unless the drill asks
+    // otherwise again.
+    const payload = {simulate_source_down: $('source_down').value === '1'};
+    const da = $('drop_after').value.trim();
+    if (da !== '') payload.drop_after_bytes = parseInt(da,10);
+    const {ok, body} = await api(`/api/decode/${j.job_id}/retry`, {method:'POST', body: JSON.stringify(payload)});
     if (!ok) log(`重试被拒：${body.reason || body.error}`);
-    else log(`重试 ${j.job_id}：复用已备 ${body.prepared_recompute} 重算行 + ${body.prepared_transfer} 传输行，剩余用量继续计入原限额`);
+    else log(`重试 ${j.job_id}：复用已备 ${body.prepared_recompute} 重算行 + ${body.prepared_transfer} 传输行（含 ${body.pending_partial_bytes} 个已收字节），剩余用量继续计入原限额`);
     state.data = body; drawDecode(state);
   };
   state.el.querySelector('[data-act=next]').onclick = async () => {
@@ -274,7 +286,7 @@ async function pollDecode(state) {
     if (prev === 'preparing' && body.status === 'interrupted')
       log(`${body.job_id} 已中断：${body.reason}`);
     if (prev === 'preparing' && body.status === 'ready')
-      log(`${body.job_id} KV 准备完成，开始续写；累计传输 ${body.transfer_used_bytes} 字节 / 重算 ${body.recompute_used} token`);
+      log(`${body.job_id} KV 准备完成，开始续写；累计传输 ${body.transfer_used_bytes} 字节 / 重算 ${body.recompute_used} token${body.reason ? '；' + body.reason : ''}`);
     if (body.status === 'failed')
       log(`${body.job_id} 失败（首个 token 保留）：${body.reason}`);
     if (body.status === 'done') break;

@@ -117,7 +117,9 @@ def decode_interrupt(job_id: str):
 
 @app.post("/api/decode/<job_id>/retry")
 def decode_retry(job_id: str):
-    status, body = _http("POST", f"{DECODE_URL}/jobs/{job_id}/retry")
+    """Forward optional fault-drill overrides for the retried attempt."""
+    data = request.get_json(silent=True) or {}
+    status, body = _http("POST", f"{DECODE_URL}/jobs/{job_id}/retry", data)
     return jsonify(body), status
 
 

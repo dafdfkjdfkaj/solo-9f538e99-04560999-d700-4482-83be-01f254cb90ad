@@ -143,12 +143,36 @@ def resume_job(job_id: str):
         return jsonify(_job_public(job))
 
 
+def _int_arg(name: str, default):
+    raw = request.args.get(name)
+    if raw is None or raw == "":
+        return default
+    return int(raw)
+
+
+def _int_arg_any(names: tuple[str, ...], default):
+    for name in names:
+        value = _int_arg(name, None)
+        if value is not None:
+            return value
+    return default
+
+
 @app.get("/jobs/<job_id>/kv")
 def get_kv(job_id: str):
-    """Serve a raw KV slice [start, end).
+    """Serve a raw KV slice [start, end), optionally a byte window of it.
 
     The response body is pure float32 payload (K rows then V rows), so its
     Content-Length equals the bytes charged against the transfer budget.
+    ``byte_start`` / ``byte_len`` let a decode process resume a chunk after a
+    dropped connection without re-sending bytes it already paid for.
+
+    ``drop_after`` is a drill fault injection: send only that many body bytes
+    and then close the connection, which makes the client observe a short
+    read.  The declared Content-Length stays the full window size.
+    ``stall_after`` sends that many bytes and then holds the connection open
+    for ``stall_seconds`` before finishing, so a decode-side chunk can be seen
+    waiting for the rest of its body.
     """
     with _lock:
         job = _jobs.get(job_id)
@@ -159,16 +183,50 @@ def get_kv(job_id: str):
                             "status": job["status"]}), 409
         cache = job["cache"]
         total = cache["K"].shape[0]
+        # Serialize under the lock so a cache update never yields a torn body.
+        start = _int_arg("start", 0)
+        end = _int_arg("end", total)
+        byte_start = _int_arg("byte_start", 0)
+        drop_after = _int_arg_any(("drop_after", "drop_after_bytes"), None)
+        stall_after = _int_arg_any(("stall_after", "stall_after_bytes"), None)
+        stall_seconds = _int_arg("stall_seconds", 5)
+        if not (0 <= start <= end <= total):
+            return jsonify({"error": f"bad range, total={total}"}), 400
+        full = serialize_kv_slice(cache, start, end)
 
-    start = int(request.args.get("start", 0))
-    end = int(request.args.get("end", total))
-    if not (0 <= start <= end <= total):
-        return jsonify({"error": f"bad range, total={total}"}), 400
+    window_len = kv_body_bytes(end - start) - byte_start
+    byte_len = _int_arg("byte_len", window_len)
+    if not (0 <= byte_start <= len(full) and 0 <= byte_len
+            and byte_start + byte_len <= len(full)):
+        return jsonify({"error": "bad byte window",
+                        "total_bytes": len(full)}), 400
+    body = full[byte_start:byte_start + byte_len]
 
-    body = serialize_kv_slice(cache, start, end)
-    resp = app.response_class(body, mimetype="application/octet-stream")
+    def stalled():
+        yield body[:stall_after]
+        time.sleep(max(0.0, float(stall_seconds)))
+        yield body[stall_after:]
+
+    if drop_after is not None and 0 <= drop_after < len(body):
+        # Stream the prefix, then abort the connection so the client sees an
+        # IncompleteRead carrying exactly the bytes that were sent.
+        def truncated():
+            yield body[:drop_after]
+            raise ConnectionAbortedError("simulated KV connection drop")
+
+        resp = app.response_class(
+            truncated(), mimetype="application/octet-stream",
+            headers={"Content-Length": str(len(body))})
+    elif stall_after is not None and 0 <= stall_after < len(body):
+        resp = app.response_class(
+            stalled(), mimetype="application/octet-stream",
+            headers={"Content-Length": str(len(body))})
+    else:
+        resp = app.response_class(body, mimetype="application/octet-stream")
     resp.headers["X-KV-Tokens"] = str(end - start)
-    resp.headers["X-KV-Bytes"] = str(kv_body_bytes(end - start))
+    resp.headers["X-KV-Bytes"] = str(len(body))
+    resp.headers["X-KV-Byte-Start"] = str(byte_start)
+    resp.headers["X-KV-Total-Bytes"] = str(kv_body_bytes(end - start))
     return resp
 
 
