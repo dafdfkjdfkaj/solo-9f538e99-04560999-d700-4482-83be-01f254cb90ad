@@ -1,0 +1,69 @@
+services:
+  # One-shot job: write the shared deterministic weights to a named volume.
+  init-weights:
+    build: .
+    command: ["python", "app/init_weights.py", "/data/weights.npz"]
+    volumes:
+      - modeldata:/data
+
+  prefill:
+    build: .
+    command: ["python", "app/prefill_app.py"]
+    environment:
+      MODEL_WEIGHTS: /data/weights.npz
+      PORT: "8001"
+      PREFILL_TOKEN_DELAY: "0.25"
+    volumes:
+      - modeldata:/data
+    depends_on:
+      init-weights:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3).status==200 else 1)"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+
+  decode:
+    build: .
+    command: ["python", "app/decode_app.py"]
+    environment:
+      MODEL_WEIGHTS: /data/weights.npz
+      PORT: "8002"
+      PREFILL_URL: http://prefill:8001
+      RECOMPUTE_CHUNK: "2"
+      TRANSFER_CHUNK: "2"
+      DECODE_STEP_DELAY: "0.15"
+    volumes:
+      - modeldata:/data
+    depends_on:
+      init-weights:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=3).status==200 else 1)"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+
+  web:
+    build: .
+    command: ["python", "app/web_app.py"]
+    environment:
+      MODEL_WEIGHTS: /data/weights.npz
+      PORT: "8000"
+      PREFILL_URL: http://prefill:8001
+      DECODE_URL: http://decode:8002
+    ports:
+      - "8000:8000"
+    volumes:
+      - modeldata:/data
+    depends_on:
+      init-weights:
+        condition: service_completed_successfully
+      prefill:
+        condition: service_healthy
+      decode:
+        condition: service_healthy
+
+volumes:
+  modeldata:

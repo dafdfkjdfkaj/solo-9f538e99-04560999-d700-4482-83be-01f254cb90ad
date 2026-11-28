@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>预填充 / 续写分离演练（KV 交接 · 中断重试）</title>
+<style>
+  :root { --bd:#d0d7de; --bg:#f6f8fa; --pf:#bfdbfe; --dc:#bbf7d0; --warn:#fde68a; --err:#fecaca; }
+  * { box-sizing: border-box; }
+  body { font-family: ui-sans-serif, system-ui, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; margin:0; background:var(--bg); color:#1f2328; }
+  header { background:#0f172a; color:#fff; padding:14px 24px; }
+  header h1 { margin:0 0 4px; font-size:18px; }
+  header p { margin:0; font-size:13px; color:#cbd5e1; }
+  main { max-width:1180px; margin:18px auto; padding:0 16px; display:grid; gap:16px; }
+  .card { background:#fff; border:1px solid var(--bd); border-radius:10px; padding:16px; }
+  .card h2 { margin:0 0 10px; font-size:15px; }
+  form .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:10px; }
+  label { font-size:12px; color:#57606a; display:block; margin-bottom:4px; }
+  input { width:100%; padding:7px 9px; border:1px solid var(--bd); border-radius:6px; font-size:13px; }
+  button { padding:7px 12px; border:1px solid #1f2937; background:#1f2937; color:#fff; border-radius:6px; font-size:13px; cursor:pointer; }
+  button.secondary { background:#fff; color:#1f2937; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
+  .job { border:1px solid var(--bd); border-radius:8px; padding:12px; margin-top:12px; background:#fbfdff; }
+  .job h3 { margin:0 0 8px; font-size:14px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .badge { font-size:11px; padding:2px 8px; border-radius:999px; font-weight:600; }
+  .badge.pf { background:var(--pf); }
+  .badge.dc { background:var(--dc); }
+  .badge.warn { background:var(--warn); }
+  .badge.err { background:var(--err); }
+  .kv { font-size:12px; }
+  .bar { height:8px; background:#e5e7eb; border-radius:99px; overflow:hidden; margin:3px 0 8px; }
+  .bar > i { display:block; height:100%; background:#2563eb; }
+  .bar.tx > i { background:#059669; }
+  table { border-collapse:collapse; width:100%; font-size:12px; margin-top:8px; }
+  th,td { border:1px solid var(--bd); padding:4px 8px; text-align:left; }
+  th { background:#f3f4f6; }
+  .tok { display:inline-block; min-width:34px; text-align:center; padding:4px 7px; border-radius:6px; margin:2px; font-size:12px; border:1px solid var(--bd); }
+  .tok.pf { background:var(--pf); }
+  .tok.dc { background:var(--dc); }
+  .muted { color:#6b7280; font-size:12px; }
+  pre.log { background:#0b1020; color:#a7f3d0; font-size:11px; padding:10px; border-radius:8px; max-height:260px; overflow:auto; white-space:pre-wrap; margin:0; }
+  .ok { color:#047857; font-weight:600; }
+  .bad { color:#b91c1c; font-weight:600; }
+  details { margin-top:8px; }
+  summary { cursor:pointer; font-size:13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>预填充 / 续写分离演练 —— 确定性单层因果注意力（Flask + NumPy）</h1>
+  <p>预填充进程与续写进程各为独立 OS 进程，加载同一份权重；每 token 标注实际执行进程，交接按「KV 正文传输字节上限 + 可重算提示 token 数」双限额决策，支持中断与断点重试。</p>
+</header>
+<main>
+  <section class="card">
+    <h2>1. 提交预填充请求（提示 token ID / 生成长度）</h2>
+    <form id="pf-form">
+      <div class="grid">
+        <div style="grid-column:span 2">
+          <label>提示 token ID（逗号分隔，取值 0–63）</label>
+          <input id="prompt" value="{{ default_prompt }}">
+        </div>
+        <div><label>生成长度（含首个 token）</label><input id="gen_len" type="number" value="6" min="1"></div>
+        <div><label>KV 正文传输字节上限</label><input id="tx_budget" type="number" value="1280"></div>
+        <div><label>续写端可重算提示 token 数</label><input id="rc_budget" type="number" value="3"></div>
+        <div><label>模拟中断：备好前 N 个后缀 KV 行后中断（留空不中断）</label><input id="interrupt_after" type="number" placeholder="例如 1" min="0"></div>
+      </div>
+      <div class="row">
+        <button type="submit">提交预填充</button>
+        <button type="button" class="secondary" id="btn-ref">单进程贪心基线（对照）</button>
+      </div>
+      <p class="muted" style="margin-top:8px">每个 KV 行（1 key + 1 value，float32）= <b>{{ kv_bytes_per_token }}</b> 字节；限额内「能接就接」，不足则保留首个 token 并说明原因。</p>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>2. 作业与交接状态</h2>
+    <div id="jobs"></div>
+    <p class="muted" id="empty-hint">暂无作业。可连续提交两笔：先暂停 A 的预填充，再对已完成首 token 的 B 发起交接，验证两进程互不阻塞。</p>
+  </section>
+
+  <section class="card">
+    <h2>3. 单进程贪心基线对照</h2>
+    <div id="ref-box" class="muted">尚未计算。</div>
+  </section>
+
+  <section class="card">
+    <h2>事件日志</h2>
+    <pre id="log" class="log"></pre>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const jobs = new Map(); // key -> {kind, el, poll:true}
+function log(msg) {
+  const t = new Date().toLocaleTimeString();
+  $('log').textContent += `[${t}] ${msg}\n`;
+  $('log').scrollTop = $('log').scrollHeight;
+}
+async function api(path, opts={}) {
+  const r = await fetch(path, {headers:{'Content-Type':'application/json'}, ...opts});
+  const body = await r.json().catch(() => ({}));
+  return {ok: r.ok, status: r.status, body};
+}
+function esc(s){ return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function badge(text, cls){ return `<span class="badge ${cls}">${esc(text)}</span>`; }
+function bar(used, total, cls='') {
+  const pct = total > 0 ? Math.min(100, Math.round(100*used/total)) : 0;
+  return `<div class="bar ${cls}"><i style="width:${pct}%"></i></div>`;
+}
+
+$('pf-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const prompt = $('prompt').value.split(',').map(x => parseInt(x.trim(),10)).filter(x => !Number.isNaN(x));
+  const gen_len = parseInt($('gen_len').value,10);
+  if (!prompt.length || prompt.some(x => x < 0 || x > 63)) return alert('提示 token 须为 0–63 的非空序列');
+  const {ok, body} = await api('/api/jobs', {method:'POST', body: JSON.stringify({prompt, gen_len})});
+  if (!ok) return alert(body.error || '提交失败');
+  log(`预填充作业 ${body.job_id} 已提交，prompt=[${prompt}] gen_len=${gen_len}`);
+  renderPrefill(body);
+});
+
+function renderPrefill(job) {
+  $('empty-hint').style.display = 'none';
+  const key = 'pf:' + job.job_id;
+  let state = jobs.get(key);
+  if (!state) {
+    const el = document.createElement('div');
+    el.className = 'job';
+    $('jobs').appendChild(el);
+    state = {kind:'pf', el, id:job.job_id, handoff:null};
+    jobs.set(key, state);
+    pollPrefill(state);
+  }
+  state.data = job;
+  drawPrefill(state);
+}
+
+function drawPrefill(state) {
+  const j = state.data;
+  const pct = Math.round(100 * j.processed / j.prompt.length);
+  const ft = j.first_token === null || j.first_token === undefined
+    ? '<span class="muted">计算中…</span>'
+    : `<span class="ok">${j.first_token}</span>（已可查看）`;
+  state.el.innerHTML = `
+    <h3>${badge('预填充进程','pf')} ${esc(j.job_id)} ${badge(j.status, j.paused?'warn':'')} ${j.paused?badge('已暂停','warn'):''}</h3>
+    <div class="kv">prompt=[${j.prompt.join(', ')}] · 进度 ${j.processed}/${j.prompt.length} (${pct}%) · 首个 token：${ft}</div>
+    ${bar(j.processed, j.prompt.length)}
+    <div class="row">
+      <button class="secondary" data-act="pause" ${j.paused || j.status!=='running'?'disabled':''}>暂停预填充</button>
+      <button class="secondary" data-act="resume" ${!j.paused?'disabled':''}>恢复</button>
+      <button data-act="handoff" ${j.first_token===null||j.first_token===undefined?'disabled':''}>发起 KV 交接（续写进程接管）</button>
+    </div>
+    <div id="dc-slot-${j.job_id.replace(/[^a-z0-9]/gi,'')}"></div>`;
+  state.el.querySelector('[data-act=pause]').onclick = async () => {
+    const {body} = await api(`/api/prefill/${j.job_id}/pause`, {method:'POST'});
+    log(`暂停 ${j.job_id}（已处理 ${body.processed}/${body.prompt.length}）——其他作业与续写不受影响`);
+    state.data = body; drawPrefill(state);
+  };
+  state.el.querySelector('[data-act=resume]').onclick = async () => {
+    const {body} = await api(`/api/prefill/${j.job_id}/resume`, {method:'POST'});
+    log(`恢复 ${j.job_id}`); state.data = body; drawPrefill(state);
+  };
+  state.el.querySelector('[data-act=handoff]').onclick = () => doHandoff(state);
+}
+
+async function pollPrefill(state) {
+  while (true) {
+    await new Promise(r => setTimeout(r, 400));
+    if (!document.body.contains(state.el)) break;
+    const {body} = await api(`/api/prefill/${state.id}`);
+    if (body.job_id) { state.data = body; drawPrefill(state); }
+    if (body.status !== 'running') break;
+  }
+}
+
+async function doHandoff(pfState) {
+  const j = pfState.data;
+  const payload = {
+    source_prefill_job: j.job_id,
+    prompt: j.prompt,
+    gen_len: j.gen_len,
+    first_token: j.first_token,
+    transfer_budget_bytes: parseInt($('tx_budget').value,10),
+    recompute_budget_tokens: parseInt($('rc_budget').value,10),
+  };
+  const ia = $('interrupt_after').value.trim();
+  if (ia !== '') payload.interrupt_after_suffix = parseInt(ia,10);
+  const {ok, body} = await api('/api/handoff', {method:'POST', body: JSON.stringify(payload)});
+  if (!ok || body.accepted === false) {
+    log(`交接被拒：${body.reason || body.error} —— 首个 token ${j.first_token} 保留，续写未完成`);
+    alert('交接未被接受：\n' + (body.reason || body.error) + '\n\n首个 token 已保留。');
+    return;
+  }
+  const dj = body.job;
+  log(`交接已接受 ${dj.job_id}：计划重算 ${dj.plan_recompute_tokens} 个前缀 token、传输 ${dj.plan_transfer_tokens} 个 KV 行`);
+  await api(`/api/prefill/${j.job_id}/handed-over`, {method:'POST'});
+  renderDecode(dj, pfState);
+}
+
+function renderDecode(job, pfState) {
+  const slot = pfState.el.querySelector(`#dc-slot-${pfState.id.replace(/[^a-z0-9]/gi,'')}`);
+  const el = document.createElement('div');
+  el.className = 'job';
+  slot.appendChild(el);
+  const state = {kind:'dc', el, id:job.job_id, data:job};
+  jobs.set('dc:'+job.job_id, state);
+  drawDecode(state);
+  pollDecode(state);
+}
+
+function drawDecode(state) {
+  const j = state.data;
+  const statusCls = j.status==='failed' ? 'err' : (j.status==='interrupted' ? 'warn' : '');
+  const toks = j.tokens.map((t,i) =>
+    `<span class="tok ${t.process==='prefill'?'pf':'dc'}" title="位置 ${t.position} · ${esc(t.note)}">${t.token_id}<br><small>${t.process==='prefill'?'P':'D'}</small></span>`).join('');
+  const attempts = j.attempts.map(a => `<li>${esc(JSON.stringify(a))}</li>`).join('');
+  state.el.innerHTML = `
+    <h3>${badge('续写进程','dc')} ${esc(j.job_id)} ${badge(j.status, statusCls)}</h3>
+    <div class="kv">交接方案：本地重算前缀 <b>${j.plan_recompute_tokens}</b> token + 拉取后缀 <b>${j.plan_transfer_tokens}</b> KV 行</div>
+    <div class="kv" style="margin-top:6px">传输字节：${j.transfer_used_bytes} / ${j.transfer_budget_bytes}（剩余 ${j.transfer_remaining_bytes}）</div>
+    ${bar(j.transfer_used_bytes, j.transfer_budget_bytes, 'tx')}
+    <div class="kv">重算 token：${j.recompute_used} / ${j.recompute_budget}（剩余 ${j.recompute_remaining}）</div>
+    ${bar(j.recompute_used, j.recompute_budget)}
+    <div class="kv">准备进度：重算 ${j.prepared_recompute}/${j.plan_recompute_tokens} · 传输 ${j.prepared_transfer}/${j.plan_transfer_tokens}</div>
+    ${j.reason ? `<div class="kv ${j.status==='failed'?'bad':''}" style="margin-top:6px">说明：${esc(j.reason)}</div>` : ''}
+    <div class="row">
+      <button class="secondary" data-act="interrupt" ${j.status!=='preparing'?'disabled':''}>模拟中断（备好部分 KV 后）</button>
+      <button data-act="retry" ${j.status!=='interrupted' && j.status!=='failed' ?'disabled':''}>重试（沿用已备 KV，继续计入原限额）</button>
+      <button data-act="next" ${j.status!=='ready' && j.status!=='done' ?'disabled':''}>生成下一 token</button>
+      <button class="secondary" data-act="all" ${j.status!=='ready' && j.status!=='done' ?'disabled':''}>一键续写到目标长度</button>
+    </div>
+    <div style="margin-top:8px"><div class="muted">token 序列（蓝 P=预填充进程，绿 D=续写进程）：</div>${toks || '<span class="muted">暂无</span>'}</div>
+    <details><summary>交接尝试记录（${j.attempts.length}）</summary><ul class="kv" style="margin:6px 0">${attempts}</ul></details>`;
+
+  state.el.querySelector('[data-act=interrupt]').onclick = async () => {
+    const {body} = await api(`/api/decode/${j.job_id}/interrupt`, {method:'POST'});
+    log(`请求中断 ${j.job_id}：等待当前 KV 分块边界生效`);
+    state.data = body;
+  };
+  state.el.querySelector('[data-act=retry]').onclick = async () => {
+    const {ok, body} = await api(`/api/decode/${j.job_id}/retry`, {method:'POST'});
+    if (!ok) log(`重试被拒：${body.reason || body.error}`);
+    else log(`重试 ${j.job_id}：复用已备 ${body.prepared_recompute} 重算行 + ${body.prepared_transfer} 传输行，剩余用量继续计入原限额`);
+    state.data = body; drawDecode(state);
+  };
+  state.el.querySelector('[data-act=next]').onclick = async () => {
+    const {ok, body} = await api(`/api/decode/${j.job_id}/next`, {method:'POST'});
+    if (!ok) return alert(body.reason || body.error || '生成失败');
+    state.data = body.job; drawDecode(state);
+    log(`下一 token=${body.token_id}（续写进程，位置 ${body.job.tokens.at(-1).position}）`);
+  };
+  state.el.querySelector('[data-act=all]').onclick = async () => {
+    let cur = state.data;
+    while (cur.status !== 'done' && (cur.status === 'ready')) {
+      const {ok, body} = await api(`/api/decode/${j.job_id}/next`, {method:'POST'});
+      if (!ok) { alert(body.reason || body.error); break; }
+      cur = body.job; state.data = cur; drawDecode(state);
+      await new Promise(r => setTimeout(r, 120));
+    }
+    if (cur.status === 'done') log(`${j.job_id} 生成完成，共 ${cur.generated.length} token`);
+  };
+}
+
+async function pollDecode(state) {
+  while (document.body.contains(state.el)) {
+    await new Promise(r => setTimeout(r, 400));
+    const {body} = await api(`/api/decode/${state.id}`);
+    if (!body.job_id) break;
+    const prev = state.data.status;
+    state.data = body;
+    drawDecode(state);
+    if (prev === 'preparing' && body.status === 'interrupted')
+      log(`${body.job_id} 已中断：${body.reason}`);
+    if (prev === 'preparing' && body.status === 'ready')
+      log(`${body.job_id} KV 准备完成，开始续写；累计传输 ${body.transfer_used_bytes} 字节 / 重算 ${body.recompute_used} token`);
+    if (body.status === 'failed')
+      log(`${body.job_id} 失败（首个 token 保留）：${body.reason}`);
+    if (body.status === 'done') break;
+  }
+}
+
+$('btn-ref').addEventListener('click', async () => {
+  const prompt = $('prompt').value.split(',').map(x => parseInt(x.trim(),10)).filter(x => !Number.isNaN(x));
+  const gen_len = parseInt($('gen_len').value,10);
+  const {body} = await api('/api/reference', {method:'POST', body: JSON.stringify({prompt, gen_len})});
+  $('ref-box').classList.remove('muted');
+  $('ref-box').innerHTML = `单进程贪心完整序列：<b>[${body.sequence.join(', ')}]</b><br>
+    <span class="muted">prompt=${body.prompt.length} 行，生成=${body.generated.join(', ')}，最终 KV 行数=${body.kv_rows}</span>
+    <div class="muted" style="margin-top:6px">各续写作业完成后可在日志中比对：分段执行的完整序列必须与此完全一致。</div>`;
+  log(`单进程贪心基线序列=[${body.sequence.join(', ')}]`);
+});
+</script>
+</body>
+</html>
